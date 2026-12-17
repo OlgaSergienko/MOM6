@@ -27,7 +27,7 @@ use MOM_regridding,           only : regridding_CS
 use MOM_remapping,            only : remappingSchemesDoc, remappingDefaultScheme, remapping_CS
 use MOM_remapping,            only : initialize_remapping, remapping_core_h, end_remapping
 use MOM_restart,              only : register_restart_field, register_restart_pair
-use MOM_restart,              only : query_initialized, set_initialized, MOM_restart_CS
+use MOM_restart,              only : query_initialized, MOM_restart_CS
 use MOM_string_functions,     only : extract_word, remove_spaces, uppercase, lowercase
 use MOM_tidal_forcing,        only : astro_longitudes, astro_longitudes_init, eq_phase, nodal_fu, tidal_frequency
 use MOM_time_manager,         only : set_date, time_type, time_minus_signed
@@ -53,7 +53,7 @@ public read_OBC_dynamics_data
 public read_OBC_tracer_data
 public update_OBC_dynamics_data
 public update_OBC_tracer_data
-public initialize_OBC_segment_reservoirs
+public initialize_OBC_tracer_reservoirs
 public open_boundary_test_extern_uv
 public open_boundary_test_extern_h
 public open_boundary_zero_normal_flow
@@ -76,7 +76,6 @@ public copy_OBC_tracer_reservoirs
 public copy_OBC_thickness_reservoirs
 public update_segment_tracer_reservoirs
 public update_segment_thickness_reservoirs
-public set_initialized_OBC_tracer_reservoirs
 public update_OBC_ramp
 public remap_OBC_fields
 public rotate_OBC_config
@@ -473,6 +472,8 @@ type, public :: ocean_OBC_type
   type(group_pass_type) :: pass_oblique  !< Structure for group halo pass
   logical :: exterior_OBC_bug   !< If true, use incorrect form of tracers exterior to OBCs.
   logical :: hor_index_bug      !< If true, recover set of a horizontal indexing bugs in the OBC code.
+  logical :: segment_end_dz_bug !< If true, use the wrong total depth at the last vorticity point of
+                                !! each OBC segment when adjusting segment data to fit the bathymetry.
   logical :: reservoir_init_bug !< If true, set the OBC tracer reservoirs at the startup of a new
                                 !! run from the interior tracer concentrations regardless of
                                 !! properties that may be explicitly specified for the reservoir
@@ -735,14 +736,20 @@ subroutine open_boundary_config(G, US, param_file, OBC)
   call get_param(param_file, mdl, "EXTERIOR_OBC_BUG", OBC%exterior_OBC_bug, &
                  "If true, recover a bug in barotropic solver and other routines when "//&
                  "boundary contitions interior to the domain are used.", &
-                 default=enable_bugs)
+                 default=.false.)
   call get_param(param_file, mdl, "OBC_HOR_INDEXING_BUG", OBC%hor_index_bug, &
                  "If true, recover set of a horizontal indexing bugs in the OBC code.", &
-                 default=enable_bugs)
+                 default=.false.)
+  call get_param(param_file, mdl, "OBC_SEGMENT_END_DZ_BUG", OBC%segment_end_dz_bug, &
+                 "If true, recover a bug that uses the average of the total depths inside and "//&
+                 "beyond the end of an OBC segment at the last vorticity point of the segment, "//&
+                 "rather than the depth inside the segment, when fitting OBC data at vorticity "//&
+                 "points to the bathymetry.  This is only used if OBC_HOR_INDEXING_BUG is false.", &
+                 default=enable_bugs, do_not_log=OBC%hor_index_bug)
   call get_param(param_file, mdl, "OBC_RESERVOIR_INIT_BUG", OBC%reservoir_init_bug, &
                  "If true, set the OBC tracer reservoirs at the startup of a new run from the "//&
                  "interior tracer concentrations regardless of properties that may be explicitly "//&
-                 "specified for the reservoir concentrations.", default=enable_bugs, do_not_log=.true.)
+                 "specified for the reservoir concentrations.", default=.false.)
   call get_param(param_file, mdl, "OBC_TEMP_SALT_NEEDED_BUG", OBC%ts_needed_bug, &
                  "If true, recover a bug that OBC temperature and salinity can be ignored "//&
                  "even if they are registered tracers in the rest of the model.", default=enable_bugs)
@@ -1526,19 +1533,19 @@ subroutine initialize_obc_tides(OBC, US, param_file)
 
   call get_param(param_file, mdl, "TIDE_USE_EQ_PHASE", OBC%add_eq_phase, &
       "If true, add the equilibrium phase argument to the specified tidal phases.", &
-      old_name="OBC_TIDE_ADD_EQ_PHASE", default=.false., do_not_log=tides)
+      default=.false., do_not_log=tides)
 
   call get_param(param_file, mdl, "TIDE_ADD_NODAL", OBC%add_nodal_terms, &
       "If true, include 18.6 year nodal modulation in the boundary tidal forcing.", &
-      old_name="OBC_TIDE_ADD_NODAL", default=.false., do_not_log=tides)
+      default=.false., do_not_log=tides)
 
   call get_param(param_file, mdl, "TIDE_REF_DATE", tide_ref_date, &
       "Reference date to use for tidal calculations and equilibrium phase.", &
-      old_name="OBC_TIDE_REF_DATE", defaults=(/0, 0, 0/), do_not_log=tides)
+      defaults=(/0, 0, 0/), do_not_log=tides)
 
   call get_param(param_file, mdl, "TIDE_NODAL_REF_DATE", nodal_ref_date, &
       "Fixed reference date to use for nodal modulation of boundary tides.", &
-      old_name="OBC_TIDE_NODAL_REF_DATE", defaults=(/0, 0, 0/), do_not_log=tides)
+      defaults=(/0, 0, 0/), do_not_log=tides)
 
   allocate(OBC%tide_names(OBC%n_tide_constituents))
   read(tide_constituent_str, *) OBC%tide_names
@@ -2604,26 +2611,14 @@ subroutine setup_OBC_tracer_reservoirs(G, GV, OBC, restart_CS)
 
         if (segment%is_E_or_W .and. set_tres_x) then
           I = segment%HI%IsdB
-          if (segment%tr_Reg%Tr(m)%is_initialized) then
-            do k=1,GV%ke ; do j=segment%HI%jsd,segment%HI%jed
-              OBC%tres_x(I,j,k,m) = I_scale * segment%tr_Reg%Tr(m)%tres(i,j,k)
-            enddo ; enddo
-          else
-            do k=1,GV%ke ; do j=segment%HI%jsd,segment%HI%jed
-              OBC%tres_x(I,j,k,m) = I_scale * segment%tr_Reg%Tr(m)%t(i,j,k)
-            enddo ; enddo
-          endif
+          do k=1,GV%ke ; do j=segment%HI%jsd,segment%HI%jed
+            OBC%tres_x(I,j,k,m) = I_scale * segment%tr_Reg%Tr(m)%tres(i,j,k)
+          enddo ; enddo
         elseif (segment%is_N_or_S .and. set_tres_y) then
           J = segment%HI%JsdB
-          if (segment%tr_Reg%Tr(m)%is_initialized) then
-            do k=1,GV%ke ; do i=segment%HI%isd,segment%HI%ied
-              OBC%tres_y(i,J,k,m) = I_scale * segment%tr_Reg%Tr(m)%tres(i,J,k)
-            enddo ; enddo
-          else
-            do k=1,GV%ke ; do i=segment%HI%isd,segment%HI%ied
-              OBC%tres_y(i,J,k,m) = I_scale * segment%tr_Reg%Tr(m)%t(i,J,k)
-            enddo ; enddo
-          endif
+          do k=1,GV%ke ; do i=segment%HI%isd,segment%HI%ied
+            OBC%tres_y(i,J,k,m) = I_scale * segment%tr_Reg%Tr(m)%tres(i,J,k)
+          enddo ; enddo
         endif
       endif ; endif
     enddo
@@ -2695,30 +2690,6 @@ subroutine setup_OBC_thickness_reservoirs(G, GV, OBC, restart_CS)
   enddo
 
 end subroutine setup_OBC_thickness_reservoirs
-
-!> Record that the tracer reservoirs have been initialized so that their values are not reset later.
-subroutine set_initialized_OBC_tracer_reservoirs(G, OBC, restart_CS)
-  type(ocean_grid_type),          intent(in)    :: G   !< Ocean grid structure
-  type(ocean_OBC_type),           intent(in)    :: OBC !< Open boundary control structure
-  type(MOM_restart_CS),           intent(inout) :: restart_CS !< MOM restart control structure
-  character(len=12) :: x_var_name, y_var_name
-  integer :: m
-
-  do m=1,OBC%ntr
-    ! Set the names of the reservoirs for this tracer in the restart file
-    if (modulo(G%HI%turns, 2) == 0) then
-      write(x_var_name,'("tres_x_",I3.3)') m
-      write(y_var_name,'("tres_y_",I3.3)') m
-    else
-      write(x_var_name,'("tres_y_",I3.3)') m
-      write(y_var_name,'("tres_x_",I3.3)') m
-    endif
-
-    if (OBC%tracer_x_reservoirs_used(m)) call set_initialized(OBC%tres_x, x_var_name, restart_CS)
-    if (OBC%tracer_y_reservoirs_used(m)) call set_initialized(OBC%tres_y, y_var_name, restart_CS)
-  enddo
-
-end subroutine set_initialized_OBC_tracer_reservoirs
 
 !> Copy radiation and oblique boundary condition coefficients (phase speeds and normalizing
 !! denominator) from the global restart arrays into the per-segment arrays.
@@ -4396,19 +4367,19 @@ subroutine read_OBC_field_data(G, GV, US, OBC, segment, m, Time)
   type(time_type),         intent(in) :: Time !< Model time
 
   ! Local variables
-  integer :: i, j
+  integer :: i, j, k
   integer :: IsdB, IedB, JsdB, JedB
   real, dimension(:,:,:), pointer :: tmp_buffer_in => NULL()  ! Unrotated input [various units]
   real, dimension(:,:,:), allocatable, target :: tmp_buffer ! A buffer for input data [various units]
   real :: dz_stack(SZK_(GV)) ! Distance between the interfaces at corner points [Z ~> m]
   integer :: ni_seg, nj_seg  ! number of src gridpoints along the segments
-  integer :: ni_buf, nj_buf  ! Number of filled values in tmp_buffer
   integer :: i_seg_offset, j_seg_offset, bug_offset
   real :: net_dz_src  ! Total vertical extent of the incoming flow in the source field [Z ~> m]
   real :: net_dz_int  ! Total vertical extent of the incoming flow in the model [Z ~> m]
   real :: scl_fac     ! A scaling factor to compensate for differences in total thicknesses [nondim]
   integer :: turns    ! Number of index quarter turns
   logical :: flip_buffer ! If true, the input buffer needs to be transposed
+  logical :: at_node  ! Flag passed to adjustEtaToFitBathymetry determining if point is at OBC node or faces
 
   if (segment%field(m)%required .and. (.not. allocated(segment%field(m)%buffer_dst))) &
     call MOM_error(FATAL, 'buffer_dst not allocated')
@@ -4461,16 +4432,10 @@ subroutine read_OBC_field_data(G, GV, US, OBC, segment, m, Time)
   ! NOTE: Rotation of face-points require that we skip the final value when not in brushcutter mode.
   if (turns /= 0) then
     flip_buffer = ((turns==1) .or. (turns==3))
-    if (OBC%brushcutter_mode .or. (.not.flip_buffer)) then
+    if (OBC%brushcutter_mode .or. (.not.segment%field(m)%on_face)) then
       call rotate_array(tmp_buffer_in, turns, tmp_buffer)
-    elseif (flip_buffer .and. segment%is_E_or_W .and. segment%field(m)%on_face) then
-      nj_buf = size(tmp_buffer, 2) - 1
-      call rotate_array(tmp_buffer_in(:nj_buf,:,:), turns, tmp_buffer(:,:nj_buf,:))
-    elseif (flip_buffer .and. segment%is_N_or_S .and. segment%field(m)%on_face) then
-      ni_buf = size(tmp_buffer, 1) - 1
-      call rotate_array(tmp_buffer_in(:,:ni_buf,:), turns, tmp_buffer(:ni_buf,:,:))
     else
-      call rotate_array(tmp_buffer_in, turns, tmp_buffer)
+      call rotate_face_buffer(tmp_buffer_in, turns, flip_buffer, segment%is_E_or_W, tmp_buffer)
     endif
 
     if (((segment%field(m)%name == 'U') .and. ((turns==1).or.(turns==2))) .or. &
@@ -4539,14 +4504,10 @@ subroutine read_OBC_field_data(G, GV, US, OBC, segment, m, Time)
 
     if (turns /= 0) then
       flip_buffer = ((turns==1) .or. (turns==3))
-      if (flip_buffer .and. segment%is_E_or_W .and. segment%field(m)%on_face) then
-        nj_buf = size(tmp_buffer, 2) - 1
-        call rotate_array(tmp_buffer_in(:nj_buf,:,:), turns, tmp_buffer(:,:nj_buf,:))
-      elseif (flip_buffer .and. segment%is_N_or_S .and. segment%field(m)%on_face) then
-        ni_buf = size(tmp_buffer, 1) - 1
-        call rotate_array(tmp_buffer_in(:,:ni_buf,:), turns, tmp_buffer(:ni_buf,:,:))
-      else
+      if (OBC%brushcutter_mode .or. (.not.segment%field(m)%on_face)) then
         call rotate_array(tmp_buffer_in, turns, tmp_buffer)
+      else
+        call rotate_face_buffer(tmp_buffer_in, turns, flip_buffer, segment%is_E_or_W, tmp_buffer)
       endif
     endif ! End of rotation
 
@@ -4589,12 +4550,9 @@ subroutine read_OBC_field_data(G, GV, US, OBC, segment, m, Time)
       endif
     endif
 
-    if ((.not.segment%field(m)%on_face) .and. (.not.OBC%hor_index_bug)) then
-      ! This point is at the OBC vorticity point nodes, rather than the OBC velocity point faces.
-      call adjustSegmentEtaToFitBathymetry(G, GV, US, segment, m, at_node=.true.)
-    else
-      call adjustSegmentEtaToFitBathymetry(G, GV, US, segment, m, at_node=.false.)
-    endif
+    at_node = (.not.segment%field(m)%on_face) .and. (.not.OBC%hor_index_bug)
+    call adjustSegmentEtaToFitBathymetry(G, GV, US, segment, m, at_node=at_node, &
+                                     end_dz_bug=(OBC%segment_end_dz_bug .and. at_node))
 
     if (segment%is_E_or_W) then
       I = IsdB
@@ -4621,8 +4579,14 @@ subroutine read_OBC_field_data(G, GV, US, OBC, segment, m, Time)
           ! Pretty sure we need to check for source/target grid consistency here
           segment%field(m)%buffer_dst(I,j,:) = 0.0  ! initialize remap destination buffer
           if (G%mask2dCu(I,j)>0.) then
-            net_dz_src = sum( segment%field(m)%dz_src(I,j,:) )
-            net_dz_int = sum( segment%dz(I,j,:) )
+            net_dz_src = 0.0
+            do k=1,segment%field(m)%nk_src
+              net_dz_src = net_dz_src + segment%field(m)%dz_src(I,j,k)
+            enddo
+            net_dz_int = 0.0
+            do k=1,GV%ke
+              net_dz_int = net_dz_int + segment%dz(I,j,k)
+            enddo
             scl_fac = net_dz_int / net_dz_src
             call remapping_core_h(OBC%remap_z_CS, &
                   segment%field(m)%nk_src,  scl_fac*segment%field(m)%dz_src(I,j,:), &
@@ -4654,8 +4618,14 @@ subroutine read_OBC_field_data(G, GV, US, OBC, segment, m, Time)
         ! Pretty sure we need to check for source/target grid consistency here
           segment%field(m)%buffer_dst(i,J,:) = 0.0  ! initialize remap destination buffer
           if (G%mask2dCv(i,J)>0.) then
-            net_dz_src = sum( segment%field(m)%dz_src(i,J,:) )
-            net_dz_int = sum( segment%dz(i,J,:) )
+            net_dz_src = 0.0
+            do k=1,segment%field(m)%nk_src
+              net_dz_src = net_dz_src + segment%field(m)%dz_src(i,J,k)
+            enddo
+            net_dz_int = 0.0
+            do k=1,GV%ke
+              net_dz_int = net_dz_int + segment%dz(i,J,k)
+            enddo
             scl_fac = net_dz_int / net_dz_src
             call remapping_core_h(OBC%remap_z_CS, &
                   segment%field(m)%nk_src, scl_fac* segment%field(m)%dz_src(i,J,:), &
@@ -4999,25 +4969,22 @@ subroutine update_OBC_tracer_data(OBC, include_bgc)
   enddo ! end segment loop
 end subroutine update_OBC_tracer_data
 
-!> Initialize thickness and tracer reservoirs to external value.
-subroutine initialize_OBC_segment_reservoirs(GV, OBC)
-  type(verticalGrid_type), intent(in) :: GV  !< Ocean vertical grid structure
-  type(ocean_OBC_type),    pointer    :: OBC !< Open boundary structure
+!> Initialize tracer reservoirs that have external data to the values in buffer_dst.
+subroutine initialize_OBC_tracer_reservoirs(OBC)
+  type(ocean_OBC_type), pointer :: OBC !< Open boundary structure
 
   ! Local variables
   type(OBC_segment_type), pointer :: segment => NULL()
   integer :: isd, ied, jsd, jed, IsdB, IedB, JsdB, JedB
   integer :: is_seg, ie_seg, js_seg, je_seg, nz
   integer :: n, m, nt, i, j, k
-  character(len=256) :: msg ! Error message
 
   if (.not. associated(OBC)) return
 
-  nz = GV%ke
+  nz = OBC%ke
 
   do n=1,OBC%number_of_segments
     segment => OBC%segment(n)
-
     if (.not. segment%on_pe) cycle
 
     isd = segment%HI%isd ; ied = segment%HI%ied ; IsdB = segment%HI%IsdB ; IedB = segment%HI%IedB
@@ -5031,32 +4998,20 @@ subroutine initialize_OBC_segment_reservoirs(GV, OBC)
       js_seg = JsdB ; je_seg = JedB ! = js_seg
     endif
 
-    ! Thickness
-    ! If the thickness reservoir has not yet been initialized, then set to external value.
-    if (OBC%thickness_x_reservoirs_used .or. OBC%thickness_y_reservoirs_used) then
-      if (.not. segment%h_Reg%is_initialized) then ! h_Reg may be initialized by fill_thickness_segments
-        do k=1,nz ; do j=js_seg,je_seg ; do i=is_seg,ie_seg
-          segment%h_Reg%h_res(i,j,k) = segment%h_Reg%h(i,j,k)
-        enddo ; enddo ; enddo
-        segment%h_Reg%is_initialized = .true.
-      endif
-    endif
-
-    ! Tracers
     ! If the tracer reservoir has not yet been initialized, then set to external value.
     do m=NUM_PHYS_FIELDS-1, segment%num_fields ! F_T = NUM_PHYS_FIELDS-1 and F_S = NUM_PHYS_FIELDS
       if ((.not. allocated(segment%field(m)%buffer_dst)) .or. &
           (segment%field(m)%bgc_tracer .and. (.not. OBC%update_OBC_seg_data))) cycle
       nt = segment%field(m)%tr_index
-      if (.not. segment%tr_Reg%Tr(nt)%is_initialized) then ! T/S may be initialized by fill_temp_salt_segments
+      if (.not. segment%tr_Reg%Tr(nt)%is_initialized) then ! Reservoirs set by OBC_scalar are skipped.
         do k=1,nz ; do j=js_seg,je_seg ; do i=is_seg,ie_seg
-          segment%tr_Reg%Tr(nt)%tres(i,j,k) = segment%tr_Reg%Tr(nt)%t(i,j,k)
+          segment%tr_Reg%Tr(nt)%tres(i,j,k) = segment%field(m)%buffer_dst(i,j,k)
         enddo ; enddo ; enddo
         segment%tr_Reg%Tr(nt)%is_initialized = .true.
       endif
     enddo ! end tracer field loop
   enddo ! end segment loop
-end subroutine initialize_OBC_segment_reservoirs
+end subroutine initialize_OBC_tracer_reservoirs
 
 !> Update the OBC ramp value as a function of time.
 !! If called with the optional argument activate=.true., record the
@@ -5455,11 +5410,11 @@ subroutine fill_obgc_segments(G, GV, OBC, tr_ptr, tr_name)
   real, dimension(:,:,:),     pointer       :: tr_ptr !< Pointer to tracer field in scaled concentration
                                                       !! units, like [S ~> ppt] for salinity.
   character(len=*),           intent(in)    :: tr_name !< Tracer name
-! Local variables
+
+  ! Local variables
   integer :: isd, ied, IsdB, IedB, jsd, jed, JsdB, JedB, n, nz, nt
   integer :: i, j, k
   type(OBC_segment_type), pointer :: segment => NULL() ! pointer to segment type list
-  real :: I_scale  ! A factor that unscales the internal units of a tracer, like [ppt S-1 ~> 1] for salinity
 
   if (.not. associated(OBC)) return
   call pass_var(tr_ptr, G%Domain)
@@ -5499,43 +5454,23 @@ subroutine fill_obgc_segments(G, GV, OBC, tr_ptr, tr_name)
       enddo ; enddo
     endif
 
-    if (.not.segment%tr_Reg%Tr(nt)%is_initialized) &
-      segment%tr_Reg%Tr(nt)%tres(:,:,:) = segment%tr_Reg%Tr(nt)%t(:,:,:)
-
-    if (OBC%reservoir_init_bug) then
-      ! OBC%tres_x and OBC%tres_y should not be set here, but in a subsequent call to setup_OBC_tracer_reservoirs.
-      ! Note that fill_obgc_segments is not called for runs that start from a restart file.
-      I_scale = 1.0
-      if (segment%tr_Reg%Tr(nt)%scale /= 0.0) I_scale = 1.0 / segment%tr_Reg%Tr(nt)%scale
-      if (segment%is_E_or_W) then
-        if (allocated(OBC%tres_x)) then
-          I = segment%HI%IsdB
-          do k=1,nz ; do j=segment%HI%jsd,segment%HI%jed
-            OBC%tres_x(I,j,k,nt) = I_scale * segment%tr_Reg%Tr(nt)%tres(I,j,k)
-          enddo ; enddo
-        endif
-      else  ! segment%is_N_or_S
-        if (allocated(OBC%tres_y)) then
-          J = segment%HI%JsdB
-          do k=1,nz ; do i=segment%HI%isd,segment%HI%ied
-            OBC%tres_y(i,J,k,nt) = I_scale * segment%tr_Reg%Tr(nt)%tres(i,J,k)
-          enddo ; enddo
-        endif
-      endif
-    endif
-
+    segment%tr_Reg%Tr(nt)%tres(:,:,:) = segment%tr_Reg%Tr(nt)%t(:,:,:)
   enddo ! End of loop over segments.
-
 end subroutine fill_obgc_segments
 
-!> Set the value of temperatures and salinities on OBC segments
-subroutine fill_temp_salt_segments(G, GV, US, OBC, tv)
+!> Set the value of temperatures and salinities, or their reservoirs, on OBC segments
+subroutine fill_temp_salt_segments(G, GV, US, OBC, tv, to_res)
   type(ocean_grid_type),   intent(in)    :: G   !< Ocean grid structure
   type(verticalGrid_type), intent(in)    :: GV  !< ocean vertical grid structure
   type(unit_scale_type),   intent(in)    :: US  !< Unit scaling
   type(ocean_OBC_type),    pointer       :: OBC !< Open boundary structure
   type(thermo_var_ptrs),   intent(in)    :: tv  !< Thermodynamics structure
+  logical,                 intent(in)    :: to_res !< If true, set the T/S reservoirs [%tres]
+                                                   !! rather than the external T/S [%t]
 
+  ! Local variables
+  real, dimension(:,:,:), pointer :: T_seg => NULL() ! Segment temperature being set [C ~> degC]
+  real, dimension(:,:,:), pointer :: S_seg => NULL() ! Segment salinity being set [S ~> ppt]
   integer :: isd, ied, IsdB, IedB, jsd, jed, JsdB, JedB, n, nz
   integer :: i, j, k
   type(OBC_segment_type), pointer :: segment => NULL() ! pointer to segment type list
@@ -5555,34 +5490,36 @@ subroutine fill_temp_salt_segments(G, GV, US, OBC, tv)
     IsdB = segment%HI%IsdB ; IedB = segment%HI%IedB
     JsdB = segment%HI%JsdB ; JedB = segment%HI%JedB
 
+    if (to_res) then
+      T_seg => segment%tr_Reg%Tr(1)%tres ; S_seg => segment%tr_Reg%Tr(2)%tres
+    else
+      T_seg => segment%tr_Reg%Tr(1)%t ; S_seg => segment%tr_Reg%Tr(2)%t
+    endif
+
     ! Fill with T and S values
     if (segment%is_E_or_W) then
       I=segment%HI%IsdB
       do k=1,nz ; do j=segment%HI%jsd,segment%HI%jed
         if (segment%direction == OBC_DIRECTION_W) then
-          segment%tr_Reg%Tr(1)%t(I,j,k) = tv%T(i+1,j,k)
-          segment%tr_Reg%Tr(2)%t(I,j,k) = tv%S(i+1,j,k)
+          T_seg(I,j,k) = tv%T(i+1,j,k)
+          S_seg(I,j,k) = tv%S(i+1,j,k)
         else
-          segment%tr_Reg%Tr(1)%t(I,j,k) = tv%T(i,j,k)
-          segment%tr_Reg%Tr(2)%t(I,j,k) = tv%S(i,j,k)
+          T_seg(I,j,k) = tv%T(i,j,k)
+          S_seg(I,j,k) = tv%S(i,j,k)
         endif
       enddo ; enddo
     else
       J=segment%HI%JsdB
       do k=1,nz ; do i=segment%HI%isd,segment%HI%ied
         if (segment%direction == OBC_DIRECTION_S) then
-          segment%tr_Reg%Tr(1)%t(i,J,k) = tv%T(i,j+1,k)
-          segment%tr_Reg%Tr(2)%t(i,J,k) = tv%S(i,j+1,k)
+          T_seg(i,J,k) = tv%T(i,j+1,k)
+          S_seg(i,J,k) = tv%S(i,j+1,k)
         else
-          segment%tr_Reg%Tr(1)%t(i,J,k) = tv%T(i,j,k)
-          segment%tr_Reg%Tr(2)%t(i,J,k) = tv%S(i,j,k)
+          T_seg(i,J,k) = tv%T(i,j,k)
+          S_seg(i,J,k) = tv%S(i,j,k)
         endif
       enddo ; enddo
     endif
-    if (.not.segment%tr_Reg%Tr(1)%is_initialized) &
-      segment%tr_Reg%Tr(1)%tres(:,:,:) = segment%tr_Reg%Tr(1)%t(:,:,:)
-    if (.not.segment%tr_Reg%Tr(2)%is_initialized) &
-      segment%tr_Reg%Tr(2)%tres(:,:,:) = segment%tr_Reg%Tr(2)%t(:,:,:)
   enddo
 
 end subroutine fill_temp_salt_segments
@@ -6508,18 +6445,20 @@ end subroutine remap_OBC_fields
 !! is dilated (expanded) to fill the void.
 !!   @remark{There is a (hard-wired) "tolerance" parameter such that the
 !! criteria for adjustment must equal or exceed 10cm.}
-subroutine adjustSegmentEtaToFitBathymetry(G, GV, US, segment, fld, at_node)
+subroutine adjustSegmentEtaToFitBathymetry(G, GV, US, segment, fld, at_node, end_dz_bug)
   type(ocean_grid_type),   intent(in)    :: G   !< The ocean's grid structure
   type(verticalGrid_type), intent(in)    :: GV  !< The ocean's vertical grid structure
   type(unit_scale_type),   intent(in)    :: US  !< A dimensional unit scaling type
   type(OBC_segment_type),  intent(inout) :: segment !< OBC segment
   integer,                 intent(in)    :: fld  !< field index to adjust thickness
   logical,                 intent(in)    :: at_node !< True this point is at the OBC nodes rather than the faces
+  logical,                 intent(in)    :: end_dz_bug !< If true, use the wrong total depth at the
+                                                 !! last node of the segment
 
   integer :: i, j, k, is, ie, js, je, nz, contractions, dilations
   real, allocatable, dimension(:,:,:) :: eta ! Segment source data interface heights [Z ~> m]
   real, allocatable, dimension(:,:)   :: dz_tot ! Segment total thicknesses [Z ~> m]
-  real :: hTolerance = 0.1 !<  Tolerance to exceed adjustment criteria [Z ~> m]
+  real :: hTolerance    !<  Tolerance to exceed adjustment criteria [Z ~> m]
   ! real :: dilate      ! A factor by which to dilate the water column [nondim]
   !character(len=100) :: mesg
 
@@ -6556,7 +6495,11 @@ subroutine adjustSegmentEtaToFitBathymetry(G, GV, US, segment, fld, at_node)
       ! Do not extrapolate past the end of a global segment.
       ! ### For a concave corner between segments, perhaps we should do something more sophisticated.
       if (Js == segment%Js_obc) dz_tot(I,Js) = segment%dZtot(I,js+1)
-      if (Je == segment%Js_obc) dz_tot(I,Je) = segment%dZtot(I,je)
+      if (end_dz_bug) then
+        if (Je == segment%Js_obc) dz_tot(I,Je) = segment%dZtot(I,je)
+      else
+        if (Je == segment%Je_obc) dz_tot(I,Je) = segment%dZtot(I,je)
+      endif
     else
       J = Js
       do I=Is,Ie
@@ -6564,7 +6507,11 @@ subroutine adjustSegmentEtaToFitBathymetry(G, GV, US, segment, fld, at_node)
       enddo
       ! Do not extrapolate past the end of a global segment.
       if (Is == segment%Is_obc) dz_tot(Is,J) = segment%dZtot(is+1,J)
-      if (Ie == segment%Is_obc) dz_tot(Ie,J) = segment%dZtot(ie,J)
+      if (end_dz_bug) then
+        if (Ie == segment%Is_obc) dz_tot(Ie,J) = segment%dZtot(ie,J)
+      else
+        if (Ie == segment%Ie_obc) dz_tot(Ie,J) = segment%dZtot(ie,J)
+      endif
     endif
   else
     do j=js,je ; do i=is,ie
@@ -6637,6 +6584,35 @@ subroutine adjustSegmentEtaToFitBathymetry(G, GV, US, segment, fld, at_node)
   deallocate(eta, dz_tot)
 
 end subroutine adjustSegmentEtaToFitBathymetry
+
+!> Rotate a buffer of face-point OBC segment data that was read on the unrotated grid.  Face data
+!! fill only the first n-1 of the n entries along the segment, so only those entries are rotated.
+!! Rotating the full buffer would reverse the unused final entry into the first position whenever
+!! the rotation reverses the along-segment direction.
+subroutine rotate_face_buffer(buf_in, turns, flip_buffer, is_E_or_W, buf)
+  real, dimension(:,:,:), intent(in)    :: buf_in      !< Buffer on the unrotated grid [various]
+  integer,                intent(in)    :: turns       !< Number of quarter turns, from 1 to 3
+  logical,                intent(in)    :: flip_buffer !< True if the i and j axes are exchanged
+  logical,                intent(in)    :: is_E_or_W   !< True if the rotated segment is E or W
+  real, dimension(:,:,:), intent(inout) :: buf         !< Buffer on the rotated grid [various]
+  integer :: n_buf  ! The number of filled face values along the segment
+
+  if (is_E_or_W) then
+    n_buf = size(buf, 2) - 1
+    if (flip_buffer) then
+      call rotate_array(buf_in(:n_buf,:,:), turns, buf(:,:n_buf,:))
+    else
+      call rotate_array(buf_in(:,:n_buf,:), turns, buf(:,:n_buf,:))
+    endif
+  else
+    n_buf = size(buf, 1) - 1
+    if (flip_buffer) then
+      call rotate_array(buf_in(:,:n_buf,:), turns, buf(:n_buf,:,:))
+    else
+      call rotate_array(buf_in(:n_buf,:,:), turns, buf(:n_buf,:,:))
+    endif
+  endif
+end subroutine rotate_face_buffer
 
 !> This is more of a rotate initialization than an actual rotate
 subroutine rotate_OBC_config(OBC_in, G_in, OBC, G, turns)
@@ -6741,8 +6717,11 @@ subroutine rotate_OBC_config(OBC_in, G_in, OBC, G, turns)
   OBC%force_bounds_in_subcell = OBC_in%force_bounds_in_subcell
   OBC%om4_remap_via_sub_cells = OBC_in%om4_remap_via_sub_cells
   OBC%remappingScheme = OBC_in%remappingScheme
+  OBC%reservoir_init_bug = OBC_in%reservoir_init_bug
+  OBC%ts_needed_bug = OBC_in%ts_needed_bug
   OBC%exterior_OBC_bug = OBC_in%exterior_OBC_bug
   OBC%hor_index_bug = OBC_in%hor_index_bug
+  OBC%segment_end_dz_bug = OBC_in%segment_end_dz_bug
   OBC%ignore_dt_obc_bgc = OBC_in%ignore_dt_obc_bgc
   OBC%tracer_dz_bug = OBC_in%tracer_dz_bug
   OBC%n_tide_constituents = OBC_in%n_tide_constituents

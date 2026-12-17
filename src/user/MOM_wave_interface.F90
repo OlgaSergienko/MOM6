@@ -62,7 +62,7 @@ type, public :: wave_parameters_CS ; private
   logical, public :: Stokes_VF = .false.    !< True if Stokes vortex force is used
   logical, public :: Passive_Stokes_VF = .false. !< Computes Stokes VF, but doesn't affect dynamics
   logical, public :: Stokes_PGF = .false.   !< True if Stokes shear pressure Gradient force is used
-  logical, public :: robust_Stokes_PGF = .false.  !< If true, use expressions to calculate the
+  logical, public :: robust_Stokes_PGF = .true.  !< If true, use expressions to calculate the
                                             !! Stokes-induced pressure gradient anomalies that are
                                             !! more accurate in the limit of thin layers.
   logical, public :: Passive_Stokes_PGF = .false. !< Keeps Stokes_PGF on, but doesn't affect dynamics
@@ -399,8 +399,7 @@ subroutine MOM_wave_interface_init(time, G, GV, US, param_file, CS, diag)
   call get_param(param_file, mdl, "ROBUST_STOKES_PGF", CS%robust_Stokes_PGF, &
        "If true, use expressions to calculate the Stokes-induced pressure gradient "//&
        "anomalies that are more accurate in the limit of thin layers.", &
-       default=.false., do_not_log=.not.CS%Stokes_PGF)
-       !### Change the default for ROBUST_STOKES_PGF to True.
+       default=.true., do_not_log=.not.CS%Stokes_PGF)
   call get_param(param_file, mdl, "PASSIVE_STOKES_PGF", CS%Passive_Stokes_PGF, &
        "Flag to make Stokes-induced pressure gradient anomaly diagnostic only.", &
        default=.false.)
@@ -1251,17 +1250,9 @@ subroutine get_Langmuir_Number( LA, G, GV, US, HBL, ustar, i, j, dz, Waves, &
       MidPoint = Bottom + 0.5*dz(k)
       Bottom = Bottom + dz(k)
 
-      if (Waves%LA_Misalign_bug) then
-        ! Given the sign convention that Dpt_LASL is negative, the next line has a bug.
-        if (MidPoint > Dpt_LASL .and. k > 1 .and. ContinueLoop) then
-          ShearDirection = atan2(V_H(1)-V_H(k), U_H(1)-U_H(k))
-          ContinueLoop = .false.
-        endif
-      else ! This version avoids the bug in the version above.
-        if (MidPoint > abs(Dpt_LASL) .and. (k > 1) .and. ContinueLoop) then
-          ShearDirection = atan2(V_H(1)-V_H(k), U_H(1)-U_H(k))
-          ContinueLoop = .false.
-        endif
+      if (MidPoint > abs(Dpt_LASL) .and. (k > 1) .and. ContinueLoop) then
+        ShearDirection = atan2(V_H(1)-V_H(k), U_H(1)-U_H(k))
+        ContinueLoop = .false.
       endif
     enddo
   endif
@@ -1476,7 +1467,7 @@ subroutine get_StokesSL_LiFoxKemper(ustar, hbl, GV, US, CS, UStokes_SL, LA)
       UStokes_sl = UStokes * (0.715 + ((r1 + r3) + r5))
     endif
 
-    if (UStokes_sl /= 0.0) LA = sqrt(US%Z_to_L*ustar / UStokes_sl)
+    if (UStokes_sl > 0.0) LA = sqrt(US%Z_to_L*ustar / UStokes_sl)
   endif
 
 end subroutine Get_StokesSL_LiFoxKemper
