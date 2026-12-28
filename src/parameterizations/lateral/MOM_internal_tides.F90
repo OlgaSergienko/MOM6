@@ -17,6 +17,7 @@ use MOM_domains, only       : AGRID, To_South, To_West, To_All, CGRID_NE
 use MOM_domains, only       : create_group_pass, do_group_pass, pass_var, pass_vector
 use MOM_domains, only       : group_pass_type, start_group_pass, complete_group_pass
 use MOM_error_handler, only : MOM_error, FATAL, WARNING, MOM_mesg, is_root_pe
+use MOM_error_handler, only : callTree_enter, callTree_leave
 use MOM_file_parser, only   : read_param, get_param, log_param, log_version, param_file_type
 use MOM_forcing_type,only   : forcing
 use MOM_grid, only          : ocean_grid_type
@@ -40,6 +41,7 @@ implicit none ; private
 #include <MOM_memory.h>
 
 public propagate_int_tide, register_int_tide_restarts
+public initialize_int_tide_energy_from_file
 public internal_tides_init, internal_tides_end
 public get_lowmode_loss, get_lowmode_diffusivity
 
@@ -76,6 +78,8 @@ type, public :: int_tide_CS ; private
   logical :: use_slopeloss_bug = .false. !< If true, the calculation of the residual of tranmission
                                          !! and reflection is wrong, leading to overestimation of
                                          !! slope loss
+  logical :: use_old_quad_bottom_drag = .false. !< If false, use Cd Ub**3 bottom drag (recommended).
+                                                !! If True, use original formulation.
   real, allocatable, dimension(:,:) :: fraction_tidal_input
                         !< how the energy from one tidal component is distributed
                         !! over the various vertical modes, 2d in frequency and mode [nondim]
@@ -217,12 +221,14 @@ type, public :: int_tide_CS ; private
                         !! for mode 5 [H Z2 T-2 ~> m3 s-2 or J m-2]
 
   real, allocatable, dimension(:) :: frequency  !< The frequency of each band [T-1 ~> s-1].
+  real, allocatable, dimension(:) :: I_freq2    !< The frequency squared inverted [T2 ~> s2]
   real :: Int_tide_decay_scale  !< vertical decay scale for St Laurent profile [Z ~> m]
   real :: Int_tide_decay_scale_slope  !< vertical decay scale for St Laurent profile on slopes [Z ~> m]
 
   type(wave_speed_CS) :: wave_speed  !< Wave speed control structure
   type(diag_ctrl), pointer :: diag => NULL() !< A structure that is used to regulate the
                         !! timing of diagnostic output.
+  real, allocatable, dimension(:,:,:) :: mask3d_ang !< 3-d land mask for angular diagnostics [nondim]
 
   !>@{ Diag handles
   ! Diag handles relevant to all modes, frequencies, and angles
@@ -245,6 +251,8 @@ type, public :: int_tide_CS ; private
              id_residual_loss_mode, &
              id_allprocesses_loss_mode, &
              id_itide_drag, &
+             id_itide_drag_times_En, &
+             id_tot_En_over_h, &
              id_Ub_mode, &
              id_cp_mode
   ! Diag handles considering: all modes, frequencies, and angles
@@ -312,7 +320,10 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
     Ub, &          ! near-bottom horizontal velocity of wave (modal) [L T-1 ~> m s-1]
     Umax           ! Maximum horizontal velocity of wave (modal) [L T-1 ~> m s-1]
   real, dimension(SZI_(G),SZJ_(G),CS%nFreq,CS%nMode) :: &
-    drag_scale     ! bottom drag scale [T-1 ~> s-1]
+    bottom_drag, & ! bottom drag energy flux [H Z2 T-3 ~> m3 s-3 or W m-2]
+    drag_scale, &  ! bottom drag scale [T-1 ~> s-1]
+    drag_scale_times_En, &  ! bottom drag scale * energy [H Z2 T-3 ~> m3 s-3 or W m-2]
+    tot_En_over_h  ! energy over total depth [Z2 T-2 ~> m2 s-2]
   real, dimension(SZI_(G),SZJ_(G)) :: &
     f2_h, &        ! The squared Coriolis parameter interpolated to tracer points [T-2 ~> s-2]
     beta2_h, &     ! |grad(f)|**2 at h-points [L-2 T-2 ~> m-2 s-2]
@@ -330,8 +341,6 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
                             ! all angles) [H Z2 T-3 ~> m3 s-3 or W m-2]
   real :: frac_per_sector ! The inverse of the number of angular, modal and frequency bins [nondim]
   real :: factor   ! Time step times tidal input fraction factor [T ~> s]
-  real :: f2       ! The squared Coriolis parameter interpolated to a tracer point [T-2 ~> s-2]
-  real :: Kmag2    ! A squared horizontal wavenumber [L-2 ~> m-2]
   real :: I_Kmag2  ! The inverse of a squared horizontal wavenumber [L2 ~> m2]
   real :: I_D_here ! The inverse of the local water column thickness [H-1 ~> m-1 or m2 kg-1]
   real :: I_mass   ! The inverse of the local water mass [R-1 Z-1 ~> m2 kg-1]
@@ -343,11 +352,10 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
   real :: PE_term  ! total potential energy of profile [R Z ~> kg m-2]
   real :: KE_term  ! total kinetic energy of profile [R Z ~> kg m-2]
   real :: U_mag    ! rescaled magnitude of horizontal profile [L Z T-1 ~> m2 s-1]
-  real :: W0       ! rescaled magnitude of vertical profile [Z T-1 ~> m s-1]
+  real :: W0_sq    ! rescaled magnitude squared of vertical profile [Z2 T-2 ~> m2 s-2]
   real :: c_phase  ! The phase speed [L T-1 ~> m s-1]
   ! real :: loss_rate  ! An energy loss rate [T-1 ~> s-1]
   real :: I_Fr2_max    ! The column maximum internal wave inverse Froude number squared [nondim]
-  real :: cn_subRO        ! A tiny wave speed to prevent division by zero [L T-1 ~> m s-1]
   real :: en_subRO        ! A tiny energy to prevent division by zero [H Z2 T-2 ~> m3 s-2 or J m-2]
   real :: En_a, En_b                                 ! Energies for time stepping [H Z2 T-2 ~> m3 s-2 or J m-2]
   real :: En_sumtmp                                  ! Energies for debugging [H Z2 L2 T-2 ~> m5 s-2 or J]
@@ -374,7 +382,6 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
   HZ2_T2_to_J_m2 = GV%H_to_kg_m2*(US%Z_to_m**2)*(US%s_to_T**2)
   J_m2_to_HZ2_T2 = GV%kg_m2_to_H*(US%m_to_Z**2)*(US%T_to_s**2)
 
-  cn_subRO = 1e-30*US%m_s_to_L_T
   en_subRO = 1e-30*J_m2_to_HZ2_T2
 
   I_dt = 1.0 / dt
@@ -392,7 +399,10 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
   TKE_itidal_input(:,:,:) = 0.
   vel_btTide(:,:,:) = 0.
   tot_vel_btTide2(:,:) = 0.
+  bottom_drag(:,:,:,:) = 0.
   drag_scale(:,:,:,:) = 0.
+  drag_scale_times_En(:,:,:,:) = 0.
+  tot_En_over_h(:,:,:,:) = 0.
   Ub(:,:,:,:) = 0.
   Umax(:,:,:,:) = 0.
 
@@ -489,23 +499,20 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
                         (G%Coriolis2Bu(I-1,J) + G%Coriolis2Bu(I,J-1)))
     enddo ; enddo
 
-! this is the right thing to do but changes diags answers, save for later
-!    ! Pre-filter TKE input once per frequency
-!    do fr=1,CS%nFreq ; do j=js,je ; do i=is,ie
-!      if (CS%frequency(fr)**2 <= f2_h(i,j)) then
-!        TKE_itidal_input(i,j,fr) = 0.0
-!      endif
-!    enddo ; enddo ; enddo
+    ! Pre-filter TKE input once per frequency
+    do fr=1,CS%nFreq ; do j=js,je ; do i=is,ie
+      if (CS%frequency(fr)**2 <= f2_h(i,j)) then
+        TKE_itidal_input(i,j,fr) = 0.0
+      endif
+    enddo ; enddo ; enddo
 
     if (CS%energized_angle <= 0) then
       frac_per_sector = 1.0 / real(CS%nAngle)
       do m=1,CS%nMode ; do fr=1,CS%nFreq
-        !factor = (dt*frac_per_sector*(1.0-CS%q_itides)) * CS%fraction_tidal_input(fr,m)
+        factor = (dt*frac_per_sector*(1.0-CS%q_itides)) * CS%fraction_tidal_input(fr,m)
         do a=1,CS%nAngle ; do j=js,je ; do i=is,ie
           if (CS%frequency(fr)**2 > f2_h(i,j)) then
-            !CS%En(i,j,a,fr,m) = CS%En(i,j,a,fr,m) + factor * TKE_itidal_input(i,j,fr)
-            CS%En(i,j,a,fr,m) = CS%En(i,j,a,fr,m) + (dt*frac_per_sector*(1.0-CS%q_itides) * &
-                                CS%fraction_tidal_input(fr,m) * TKE_itidal_input(i,j,fr))
+            CS%En(i,j,a,fr,m) = CS%En(i,j,a,fr,m) + factor * TKE_itidal_input(i,j,fr)
           endif
         enddo ; enddo ; enddo
       enddo ; enddo
@@ -513,12 +520,10 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
       frac_per_sector = 1.0
       a = CS%energized_angle
       do m=1,CS%nMode ; do fr=1,CS%nFreq
-        !factor = (dt*frac_per_sector*(1.0-CS%q_itides)) * CS%fraction_tidal_input(fr,m)
+        factor = (dt*frac_per_sector*(1.0-CS%q_itides)) * CS%fraction_tidal_input(fr,m)
         do j=js,je ; do i=is,ie
           if (CS%frequency(fr)**2 > f2_h(i,j)) then
-            !CS%En(i,j,a,fr,m) = CS%En(i,j,a,fr,m) + factor * TKE_itidal_input(i,j,fr)
-            CS%En(i,j,a,fr,m) = CS%En(i,j,a,fr,m) + (dt*frac_per_sector*(1.0-CS%q_itides) * &
-                                CS%fraction_tidal_input(fr,m) * TKE_itidal_input(i,j,fr))
+            CS%En(i,j,a,fr,m) = CS%En(i,j,a,fr,m) + factor * TKE_itidal_input(i,j,fr)
           endif
         enddo ; enddo
       enddo ; enddo
@@ -714,19 +719,8 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
 
   enddo ! end subcycling
 
-  ! Apply various dissipation mechanisms.
-  if (CS%apply_background_drag .or. CS%apply_bottom_drag &
-      .or. CS%apply_wave_drag .or. CS%apply_Froude_drag &
-      .or. (CS%id_tot_En > 0)) then
-    tot_En(:,:) = 0.0
-    tot_En_mode(:,:,:,:) = 0.0
-    do m=1,CS%nMode ; do fr=1,CS%Nfreq
-      do j=js,je ; do i=is,ie ; do a=1,CS%nAngle
-        tot_En(i,j) = tot_En(i,j) + CS%En(i,j,a,fr,m)
-        tot_En_mode(i,j,fr,m) = tot_En_mode(i,j,fr,m) + CS%En(i,j,a,fr,m)
-      enddo ; enddo ; enddo
-    enddo ; enddo
-  endif
+  avg_enabled = query_averaging_enabled(CS%diag, time_end=time_end)
+  call enable_averages(dt, time_end, CS%diag)
 
   ! Extract the energy for mixing due to misc. processes (background leakage)------
   if (CS%apply_background_drag) then
@@ -781,35 +775,117 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
     enddo ; enddo
   endif
 
+  ! Extract the energy for mixing due to scattering (wave-drag)--------------------
+  ! still need to allow a portion of the extracted energy to go to higher modes.
+  ! First, find velocity profiles
+  if (CS%apply_wave_drag .or. CS%apply_Froude_drag .or. CS%apply_bottom_drag) then
+    ! total energy may have changed after previous loss term was applied, update
+    tot_En_mode(:,:,:,:) = 0.0
+    do m=1,CS%nMode ; do fr=1,CS%Nfreq
+      do j=js,je ; do i=is,ie ; do a=1,CS%nAngle
+        tot_En_mode(i,j,fr,m) = tot_En_mode(i,j,fr,m) + CS%En(i,j,a,fr,m)
+      enddo ; enddo ; enddo
+    enddo ; enddo
+
+    do m=1,CS%nMode ; do fr=1,CS%Nfreq
+
+      freq2 = CS%frequency(fr)**2
+
+      ! compute near-bottom and max horizontal baroclinic velocity values at each point
+      do j=js,je ; do i=is,ie
+        id_g = i + G%idg_offset ; jd_g = j + G%jdg_offset ! for debugging
+
+        if ( (G%mask2dT(i,j) > 0.5) .and. (freq2 > f2_h(i,j)) ) then
+          ! Calculate wavenumber magnitude inverse
+          I_Kmag2 = (cn(i,j,m)**2) / (freq2 - f2_h(i,j))
+          ! Back-calculate amplitude from energy equation
+          ! Units here are [R Z ~> kg m-2]
+          KE_term = 0.25*GV%H_to_RZ*( (((freq2 + f2_h(i,j))*CS%I_freq2(fr)*I_Kmag2)*US%L_to_Z**2*CS%int_U2(i,j,m)) + &
+                                   CS%int_w2(i,j,m) )
+          PE_term = 0.25*GV%H_to_RZ*( CS%int_N2w2(i,j,m) * CS%I_freq2(fr) )
+
+          if (KE_term + PE_term > 0.0) then
+            W0_sq = GV%H_to_RZ * tot_En_mode(i,j,fr,m) / (KE_term + PE_term)
+            U_mag = sqrt(W0_sq * ((freq2 + f2_h(i,j)) * CS%I_freq2(fr)) * (0.5*I_Kmag2))
+            ! scaled maximum tidal velocity
+            Umax(i,j,fr,m) = U_mag * abs(CS%u_struct_max(i,j,m))
+            ! scaled bottom tidal velocity
+            Ub(i,j,fr,m) = U_mag * abs(CS%u_struct_bot(i,j,m))
+          else
+            !call MOM_error(WARNING, "MOM internal tides: KE + PE <= 0.0; setting to W0 to 0.0")
+            Umax(i,j,fr,m) = 0.0
+            Ub(i,j,fr,m) = 0.0
+          endif
+
+        else
+          Umax(i,j,fr,m) = 0.0
+          Ub(i,j,fr,m) = 0.0
+        endif
+      enddo ; enddo ! i-loop, j-loop
+    enddo ; enddo ! fr-loop, m-loop
+  endif ! apply_wave, bottom or _Froude_drag (Ub or Umax needed)
+
   ! Extract the energy for mixing due to bottom drag-------------------------------
   if (CS%apply_bottom_drag) then
+
     do j=jsd,jed ; do i=isd,ied ; htot(i,j) = 0.0 ; enddo ; enddo
 
-    call get_barotropic_tidal_vel(G, vel_btTide, CS%nFreq, inttide_input_CSp)
-
-    do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
-      tot_vel_btTide2(i,j) =  tot_vel_btTide2(i,j) + (vel_btTide(i,j,fr)**2)
-    enddo ; enddo ; enddo
+    if (CS%use_old_quad_bottom_drag) then
+      call get_barotropic_tidal_vel(G, vel_btTide, CS%nFreq, inttide_input_CSp)
+      do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
+        tot_vel_btTide2(i,j) =  tot_vel_btTide2(i,j) + (vel_btTide(i,j,fr)**2)
+      enddo ; enddo ; enddo
+    endif
 
     do k=1,GV%ke ; do j=jsd,jed ; do i=isd,ied
       htot(i,j) = htot(i,j) + h(i,j,k)
     enddo ; enddo ; enddo
+
     if (GV%Boussinesq) then
       ! This is mathematically equivalent to the form in the option below, but they differ at roundoff.
-      do m=1,CS%NMode ; do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
-        I_D_here = 1.0 / (max(htot(i,j), CS%drag_min_depth))
-        drag_scale(i,j,fr,m) = CS%cdrag * sqrt(max(0.0, US%L_to_Z**2*tot_vel_btTide2(i,j) + &
-                             (tot_En_mode(i,j,fr,m) * I_D_here))) * GV%Z_to_H*I_D_here
-      enddo ; enddo ; enddo ; enddo
+      if (CS%use_old_quad_bottom_drag) then
+        do m=1,CS%NMode ; do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
+          I_D_here = 1.0 / (max(htot(i,j), CS%drag_min_depth))
+          drag_scale(i,j,fr,m) = CS%cdrag * sqrt(max(0.0, US%L_to_Z**2*tot_vel_btTide2(i,j) + &
+                               (tot_En_mode(i,j,fr,m) * I_D_here))) * GV%Z_to_H*I_D_here
+        enddo ; enddo ; enddo ; enddo
+      else
+        do m=1,CS%NMode ; do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
+          bottom_drag(i,j,fr,m) = (((((CS%cdrag*US%L_to_Z**3)*GV%Z_to_H)*Ub(i,j,fr,m)) * &
+                                 Ub(i,j,fr,m))*Ub(i,j,fr,m))
+          ! divide by energy to get drag scale [T-1]
+          if (tot_En_mode(i,j,fr,m) > 0.) then
+            drag_scale(i,j,fr,m) = min(bottom_drag(i,j,fr,m), tot_En_mode(i,j,fr,m)*I_dt) / tot_En_mode(i,j,fr,m)
+          else
+            drag_scale(i,j,fr,m) = 0.
+          endif
+        enddo ; enddo ; enddo ; enddo
+      endif ! old drag
     else
-      do m=1,CS%NMode ; do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
-        I_D_here = 1.0 / (max(htot(i,j), CS%drag_min_depth))
-        I_mass = GV%RZ_to_H * I_D_here
-        drag_scale(i,j,fr,m) = (CS%cdrag * (Rho_bot(i,j)*I_mass)) * &
-                              sqrt(max(0.0, US%L_to_Z**2*tot_vel_btTide2(i,j) + &
-                                            (tot_En_mode(i,j,fr,m) * I_D_here)))
-      enddo ; enddo ; enddo ; enddo
-    endif
+      if (CS%use_old_quad_bottom_drag) then
+        do m=1,CS%NMode ; do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
+          I_D_here = 1.0 / (max(htot(i,j), CS%drag_min_depth))
+          I_mass = GV%RZ_to_H * I_D_here
+          drag_scale(i,j,fr,m) = (CS%cdrag * (Rho_bot(i,j)*I_mass)) * &
+                                sqrt(max(0.0, US%L_to_Z**2*tot_vel_btTide2(i,j) + &
+                                              (tot_En_mode(i,j,fr,m) * I_D_here)))
+        enddo ; enddo ; enddo ; enddo
+      else
+        do m=1,CS%NMode ; do fr=1,CS%Nfreq ; do j=jsd,jed ; do i=isd,ied
+          I_D_here = 1.0 / (max(htot(i,j), CS%drag_min_depth))
+          I_mass = GV%RZ_to_H * I_D_here
+          bottom_drag(i,j,fr,m) = ((((((CS%cdrag*(Rho_bot(i,j)*I_mass)) * &
+                                 US%L_to_Z**3)*GV%Z_to_H)*Ub(i,j,fr,m)) * &
+                                 Ub(i,j,fr,m))*Ub(i,j,fr,m))
+          ! divide by energy to get drag scale [T-1]
+          if (tot_En_mode(i,j,fr,m) > 0.) then
+            drag_scale(i,j,fr,m) = min(bottom_drag(i,j,fr,m), tot_En_mode(i,j,fr,m)*I_dt) / tot_En_mode(i,j,fr,m)
+          else
+            drag_scale(i,j,fr,m) = 0.
+          endif
+        enddo ; enddo ; enddo ; enddo
+      endif ! old drag
+    endif ! boussinesq
 
     if (CS%debug) call hchksum(drag_scale(:,:,1,1), "dragscale", G%HI, haloshift=0, unscale=US%s_to_T)
     if (CS%debug) call hchksum(tot_vel_btTide2(:,:), "tot_vel_btTide2", G%HI, haloshift=0, unscale=US%L_T_to_m_s**2)
@@ -822,6 +898,23 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
       CS%TKE_quad_loss(i,j,a,fr,m)  = (En_b - En_a) * I_dt
       CS%En(i,j,a,fr,m) = En_a
     enddo ; enddo ; enddo ; enddo ; enddo
+  endif
+
+    do m=1,CS%nMode ; do fr=1,CS%nFreq ; do j=js,je ; do i=is,ie
+      if (htot(i,j) > 0.) then
+        I_D_here = 1.0 / htot(i,j)
+      else
+        I_D_here = 0.
+      endif
+      tot_En_over_h(i,j,fr,m) = tot_En_mode(i,j,fr,m) * I_D_here
+    enddo ; enddo ; enddo ; enddo
+
+  if (query_averaging_enabled(CS%diag)) then
+    do m=1,CS%nMode ; do fr=1,CS%nFreq
+      if (CS%id_itide_drag_times_En(fr,m) > 0) call post_data(CS%id_itide_drag_times_En(fr,m), &
+                                                              drag_scale(:,:,fr,m)*tot_En_mode(:,:,fr,m), CS%diag)
+      if (CS%id_tot_En_over_h(fr,m) > 0) call post_data(CS%id_tot_En_over_h(fr,m), tot_En_over_h(:,:,fr,m), CS%diag)
+    enddo ; enddo
   endif
 
   if (CS%force_posit_En) then
@@ -859,51 +952,6 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
     enddo ; enddo ; enddo
   endif
 
-  ! Extract the energy for mixing due to scattering (wave-drag)--------------------
-  ! still need to allow a portion of the extracted energy to go to higher modes.
-  ! First, find velocity profiles
-  if (CS%apply_wave_drag .or. CS%apply_Froude_drag) then
-    do m=1,CS%nMode ; do fr=1,CS%Nfreq
-
-      ! compute near-bottom and max horizontal baroclinic velocity values at each point
-      do j=js,je ; do i=is,ie
-        id_g = i + G%idg_offset ; jd_g = j + G%jdg_offset ! for debugging
-
-        ! Calculate wavenumber magnitude
-        freq2 = CS%frequency(fr)**2
-
-        f2 = (0.25*(G%CoriolisBu(I,J) + G%CoriolisBu(I-1,J-1) + &
-                    G%CoriolisBu(I,J-1) + G%CoriolisBu(I-1,J)))**2
-        Kmag2 = (freq2 - f2) / ((cn(i,j,m)**2) + (cn_subRO**2))
-
-
-        ! Back-calculate amplitude from energy equation
-        if ( (G%mask2dT(i,j) > 0.5) .and. (freq2*Kmag2 > 0.0)) then
-          ! Units here are [R Z ~> kg m-2]
-          KE_term = 0.25*GV%H_to_RZ*( (((freq2 + f2) / (freq2*Kmag2))*US%L_to_Z**2*CS%int_U2(i,j,m)) + &
-                                   CS%int_w2(i,j,m) )
-          PE_term = 0.25*GV%H_to_RZ*( CS%int_N2w2(i,j,m) / freq2 )
-
-          if (KE_term + PE_term > 0.0) then
-            W0 = sqrt( GV%H_to_RZ * tot_En_mode(i,j,fr,m) / (KE_term + PE_term) )
-          else
-            !call MOM_error(WARNING, "MOM internal tides: KE + PE <= 0.0; setting to W0 to 0.0")
-            W0 = 0.0
-          endif
-
-          U_mag = W0 * sqrt((freq2 + f2) / (2.0*freq2*Kmag2))
-          ! scaled maximum tidal velocity
-          Umax(i,j,fr,m) = abs(U_mag * CS%u_struct_max(i,j,m))
-          ! scaled bottom tidal velocity
-          Ub(i,j,fr,m) = abs(U_mag * CS%u_struct_bot(i,j,m))
-        else
-          Umax(i,j,fr,m) = 0.
-          Ub(i,j,fr,m) = 0.
-        endif
-
-      enddo ; enddo ! i-loop, j-loop
-    enddo ; enddo ! fr-loop, m-loop
-  endif ! apply_wave or _Froude_drag (Ub or Umax needed)
   ! Finally, apply loss
   if (CS%apply_wave_drag) then
     ! Calculate loss rate and apply loss over the time step
@@ -963,10 +1011,11 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
 
     ! Pick out maximum baroclinic velocity values; calculate Fr=max(u)/c_phase
     do m=1,CS%nMode ; do fr=1,CS%Nfreq
+      freq  = abs(CS%frequency(fr))
       freq2 = CS%frequency(fr)**2
       do j=js,je ; do i=is,ie
         ! Calculate horizontal phase velocity magnitudes
-        cn2   = (cn(i,j,m)**2) + (cn_subRO**2)
+        cn2   = (cn(i,j,m)**2)
         c_phase = 0.0
         CS%TKE_Froude_loss(i,j,:,fr,m) = 0. ! init for all angles
         if (freq2 > f2_h(i,j)) then
@@ -1100,8 +1149,6 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
   endif
 
   ! Output diagnostics.************************************************************
-  avg_enabled = query_averaging_enabled(CS%diag, time_end=time_end)
-  call enable_averages(dt, time_end, CS%diag)
 
   if (query_averaging_enabled(CS%diag)) then
     ! Output internal wave modal wave speeds
@@ -1109,7 +1156,18 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
     do m=1,CS%nMode ; if (CS%id_cn(m) > 0) call post_data(CS%id_cn(m), cn(:,:,m), CS%diag) ; enddo
 
     ! Output two-dimensional diagnostics
-    if (CS%id_tot_En > 0)     call post_data(CS%id_tot_En, tot_En, CS%diag)
+
+    ! total energy
+    if (CS%id_tot_En > 0) then
+      tot_En(:,:) = 0.0
+      do m=1,CS%nMode ; do fr=1,CS%Nfreq
+        do j=js,je ; do i=is,ie ; do a=1,CS%nAngle
+          tot_En(i,j) = tot_En(i,j) + CS%En(i,j,a,fr,m)
+        enddo ; enddo ; enddo
+      enddo ; enddo
+      call post_data(CS%id_tot_En, tot_En(:,:), CS%diag)
+    endif
+
     do fr=1,CS%nFreq
       if (CS%id_TKE_itidal_input(fr) > 0) call post_data(CS%id_TKE_itidal_input(fr), &
                                                          TKE_itidal_input(:,:,fr), CS%diag)
@@ -1125,7 +1183,7 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
       do a=1,CS%nAngle ; do j=js,je ; do i=is,ie
         tot_En(i,j) = tot_En(i,j) + CS%En(i,j,a,fr,m)
       enddo ; enddo ; enddo
-      call post_data(CS%id_En_mode(fr,m), tot_En, CS%diag)
+      call post_data(CS%id_En_mode(fr,m), tot_En(:,:), CS%diag)
     endif ; enddo ; enddo
 
     ! split energy array into multiple restarts
@@ -1159,7 +1217,7 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
 
     ! Output 3-D (i,j,a) energy density for each frequency and mode
     do m=1,CS%nMode ; do fr=1,CS%Nfreq ; if (CS%id_En_ang_mode(fr,m) > 0) then
-      call post_data(CS%id_En_ang_mode(fr,m), CS%En(:,:,:,fr,m) , CS%diag)
+      call post_data(CS%id_En_ang_mode(fr,m), CS%En(:,:,:,fr,m), CS%diag, mask=CS%mask3d_ang)
     endif ; enddo ; enddo
 
     ! Output 2-D energy loss (summed over angles, freq, modes)
@@ -1262,7 +1320,8 @@ subroutine propagate_int_tide(h, tv, Nb, Rho_bot, dt, G, GV, US, inttide_input_C
 
     ! Output 3-D (i,j,a) energy loss for each frequency and mode
     do m=1,CS%nMode ; do fr=1,CS%Nfreq ; if (CS%id_itidal_loss_ang_mode(fr,m) > 0) then
-      call post_data(CS%id_itidal_loss_ang_mode(fr,m), CS%TKE_itidal_loss(:,:,:,fr,m) , CS%diag)
+      call post_data(CS%id_itidal_loss_ang_mode(fr,m), CS%TKE_itidal_loss(:,:,:,fr,m), CS%diag, &
+                     mask=CS%mask3d_ang)
     endif ; enddo ; enddo
 
     ! Output 2-D period-averaged horizontal near-bottom mode velocity for each frequency and mode
@@ -1411,9 +1470,9 @@ subroutine itidal_lowmode_loss(G, GV, US, CS, Nb, Rho_bot, Ub, En, TKE_loss_fixe
 
     ! Calculate TKE loss rate; units of [H Z2 T-3 ~> m3 s-3 or W m-2] here.
     if (GV%Boussinesq .or. GV%semi_Boussinesq) then
-      TKE_loss_tot = q_itides * GV%RZ_to_H*GV%Z_to_H*TKE_loss_fixed(i,j)*max(Nb(i,j),0.)*Ub(i,j,fr,m)**2
+      TKE_loss_tot = q_itides * GV%RZ_to_H*GV%Z_to_H*TKE_loss_fixed(i,j)*Nb(i,j)*Ub(i,j,fr,m)**2
     else
-      TKE_loss_tot = q_itides * (GV%RZ_to_H*GV%RZ_to_H*Rho_bot(i,j))*TKE_loss_fixed(i,j)*max(Nb(i,j),0.)*Ub(i,j,fr,m)**2
+      TKE_loss_tot = q_itides * (GV%RZ_to_H*GV%RZ_to_H*Rho_bot(i,j))*TKE_loss_fixed(i,j)*Nb(i,j)*Ub(i,j,fr,m)**2
     endif
 
     ! Update energy remaining (this is a pseudo implicit calc)
@@ -3412,6 +3471,12 @@ subroutine register_int_tide_restarts(G, GV, US, param_file, CS, restart_CS)
   call get_param(param_file, "MOM", "INTERNAL_TIDE_FREQS", num_freq, default=1)
   call get_param(param_file, "MOM", "INTERNAL_TIDE_MODES", num_mode, default=1)
 
+  if (num_mode > 5) call MOM_error(FATAL, &
+      "register_int_tide_restarts: INTERNAL_TIDE_MODES cannot exceed 5.")
+  CS%nAngle = num_angle
+  CS%nFreq = num_freq
+  CS%nMode = num_mode
+
   ! define restart units depemding on Boussinesq
   call get_param(param_file, "MOM", "BOUSSINESQ", Boussinesq, &
                  "If true, make the Boussinesq approximation.", default=.true., do_not_log=.true.)
@@ -3514,6 +3579,117 @@ subroutine register_int_tide_restarts(G, GV, US, param_file, CS, restart_CS)
   endif
 
 end subroutine register_int_tide_restarts
+
+!> Initialize internal tide energy density fields (modes 1 to 5) on the model grid from a file.
+subroutine initialize_int_tide_energy_from_file(G, GV, US, param_file, CS, just_read)
+  type(ocean_grid_type),   intent(inout) :: G          !< The ocean's grid structure.
+  type(verticalGrid_type), intent(in)    :: GV         !< The ocean's vertical grid structure.
+  type(unit_scale_type),   intent(in)    :: US         !< A dimensional unit scaling type.
+  type(param_file_type),   intent(in)    :: param_file !< A structure to parse for run-time parameters.
+  type(int_tide_CS),       pointer       :: CS         !< Internal tide control structure.
+  logical,                 intent(in)    :: just_read  !< If true, only read parameters without
+                                                       !! modifying the energy fields.
+
+  ! Local variables
+  character(len=40)  :: mdl = "initialize_int_tide_energy_from_file" ! This subroutine's name.
+  character(len=200) :: filename, energy_file, inputdir ! Strings for file and directory paths.
+  character(len=64), allocatable :: energy_var(:) ! Variable names for each mode in the input file.
+  character(len=32)  :: param_name   ! Run-time parameter name for a mode's IC variable.
+  character(len=32)  :: default_var  ! Default variable name for a mode in the input file.
+  character(len=16)  :: mode_str     ! Vertical mode index formatted as a string.
+  real :: HZ2_T2_to_MKS ! Conversion factor from internal energy density units to file units
+                        ! [m3 s-2 T2 H-1 Z-2 ~> 1] or [J m-2 T2 H-1 Z-2 ~> 1].
+  real :: MKS_to_HZ2_T2 ! Conversion factor from file energy density units to internal units
+                        ! [H Z2 T-2 m-3 s2 ~> 1] or [H Z2 T-2 J-1 m2 ~> 1].
+  logical :: debug      ! If true, write debugging checksums.
+  integer :: is, ie, js, je, m
+
+  if (.not.associated(CS)) call MOM_error(FATAL, &
+      "initialize_int_tide_energy_from_file: called with an unassociated control structure.")
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+
+  if (.not.just_read) call callTree_enter(trim(mdl)//"(), MOM_internal_tides.F90")
+
+  energy_file = ""
+  call get_param(param_file, mdl, "INTERNAL_TIDE_ENERGY_FILE", energy_file, &
+                 "The name of the internal tide energy initial condition file.", &
+                 fail_if_missing=.not.just_read, do_not_log=just_read)
+  call get_param(param_file, mdl, "INPUTDIR", inputdir, default=".", do_not_log=just_read)
+  inputdir = slasher(inputdir)
+
+  filename = trim(energy_file)
+  if (scan(energy_file, '/') == 0) then ! prepend inputdir if only a filename is given
+    filename = trim(inputdir)//trim(energy_file)
+  endif
+  if (.not.just_read) call log_param(param_file, mdl, "INPUTDIR/INTERNAL_TIDE_ENERGY_FILE", filename)
+
+  allocate(energy_var(CS%nMode))
+  energy_var(:) = ""
+  do m=1,CS%nMode
+    write(mode_str, '(I0)') m
+    param_name = "IW_ENERGY_MODE"//trim(mode_str)//"_IC_VAR"
+    default_var = "IW_energy_mode"//trim(mode_str)
+    call get_param(param_file, mdl, trim(param_name), energy_var(m), &
+                   "The initial condition variable for mode "//trim(mode_str)//&
+                   " internal wave energy density in INTERNAL_TIDE_ENERGY_FILE.", &
+                   default=trim(default_var), do_not_log=just_read)
+  enddo
+
+  call get_param(param_file, mdl, "DEBUG", debug, default=.false., do_not_log=.true.)
+
+  if (just_read) then
+    deallocate(energy_var)
+    return ! All run-time parameters have been read, so return.
+  endif
+
+  if (.not.file_exists(filename, G%Domain)) call MOM_error(FATAL, &
+      "initialize_int_tide_energy_from_file: Unable to open "//trim(filename))
+
+  ! Match the dimensional rescaling used for internal tide restart fields in register_int_tide_restarts.
+  HZ2_T2_to_MKS = GV%H_to_MKS * (US%Z_to_m**2) * (US%s_to_T**2)
+  MKS_to_HZ2_T2 = 1.0 / HZ2_T2_to_MKS
+
+  if (CS%nMode >= 1) call read_mode_energy(CS%En_restart_mode1, 1, energy_var(1))
+  if (CS%nMode >= 2) call read_mode_energy(CS%En_restart_mode2, 2, energy_var(2))
+  if (CS%nMode >= 3) call read_mode_energy(CS%En_restart_mode3, 3, energy_var(3))
+  if (CS%nMode >= 4) call read_mode_energy(CS%En_restart_mode4, 4, energy_var(4))
+  if (CS%nMode >= 5) call read_mode_energy(CS%En_restart_mode5, 5, energy_var(5))
+
+  deallocate(energy_var)
+  call do_group_pass(CS%pass_En, G%Domain)
+
+  call callTree_leave(trim(mdl)//"()")
+
+  contains
+
+  !> Read one internal tide mode energy density array from file, mask land, and copy into CS%En.
+  subroutine read_mode_energy(En_mode, mode_idx, var_name)
+    real, dimension(SZI_(G),SZJ_(G),CS%nAngle,CS%nFreq), &
+                      intent(inout) :: En_mode  !< Mode energy density [H Z2 T-2 ~> m3 s-2 or J m-2]
+    integer,          intent(in)    :: mode_idx !< Vertical mode index (1 to 5)
+    character(len=*), intent(in)    :: var_name !< Variable name in the input file
+
+    integer :: i, j, a, fr
+    character(len=64) :: mesg
+
+    call MOM_read_data(filename, var_name, En_mode(:,:,:,:), G%Domain, &
+                       timelevel=1, scale=MKS_to_HZ2_T2)
+
+    do fr=1,CS%nFreq ; do a=1,CS%nAngle ; do j=js,je ; do i=is,ie
+      if (G%mask2dT(i,j) == 0.0) En_mode(i,j,a,fr) = 0.0
+      CS%En(i,j,a,fr,mode_idx) = En_mode(i,j,a,fr)
+    enddo ; enddo ; enddo ; enddo
+
+    if (debug) then
+      do fr=1,CS%nFreq
+        write(mesg,'("initialize_int_tide_energy: En_mode",I0," fr=",I0)') mode_idx, fr
+        call hchksum(En_mode(:,:,:,fr), trim(mesg), G%HI, haloshift=0, unscale=HZ2_T2_to_MKS)
+      enddo
+    endif
+  end subroutine read_mode_energy
+
+end subroutine initialize_int_tide_energy_from_file
 
 !> This subroutine initializes the internal tides module.
 subroutine internal_tides_init(Time, G, GV, US, param_file, diag, CS)
@@ -3624,19 +3800,23 @@ subroutine internal_tides_init(Time, G, GV, US, param_file, diag, CS)
 
   ! Allocate and populate frequency array (each a multiple of first for now)
   allocate(CS%frequency(num_freq))
+  allocate(CS%I_freq2(num_freq))
 
 
   call get_param(param_file, mdl, "DEBUG", CS%debug, &
                  "If true, write out verbose debugging data.", &
                  default=.false., debuggingParam=.true.)
 
-  ! The periods of the tidal constituents for internal tides raytracing
+  ! The periods of the tidal constituents for internal tides raytracing (default = M2)
+  periods(:) = "44714."
   call read_param(param_file, "TIDAL_PERIODS", periods)
 
   do fr=1,num_freq
     period = US%s_to_T*extract_real(periods, " ,", fr, 0.)
     if (period == 0.) call MOM_error(FATAL, "MOM_internal_tides: invalid tidal period")
     CS%frequency(fr) = 8.0*atan(1.0)/period
+    if (CS%frequency(fr) == 0.) call MOM_error(FATAL, "MOM_internal_tides: invalid tidal frquency")
+    CS%I_freq2(fr) = 1.0 / (CS%frequency(fr)**2)
   enddo
 
   ! Read all relevant parameters and write them to the model log.
@@ -3715,6 +3895,9 @@ subroutine internal_tides_init(Time, G, GV, US, param_file, diag, CS)
   call get_param(param_file, mdl, "INTTIDES_SLOPELOSS_BUG", CS%use_slopeloss_bug, &
                  "If true, slope loss is overestimated because of wrong calculation of residual"//&
                  "of the transmission and reflection", default=enable_bugs)
+  call get_param(param_file, mdl, "USE_OLD_QUAD_BOTTOM_DRAG", CS%use_old_quad_bottom_drag, &
+                 "If true, bottom drag is computed from barotropic tides + mode energy (likey wrong)."//&
+                 "If False, bottom drag is computed with Cd Ub**3, with Ub = bottom velocity of mode.", default=.false.)
   call get_param(param_file, mdl, "MINTHICK_TKE_TO_KD", CS%min_thick_layer_Kd, &
                  "The minimum thickness allowed with TKE_to_Kd.", &
                  units="m", default=1e-6, scale=GV%m_to_H)
@@ -4090,6 +4273,8 @@ subroutine internal_tides_init(Time, G, GV, US, param_file, diag, CS)
                  'J m-2', conversion=HZ2_T2_to_J_m2)
 
   allocate(CS%id_itide_drag(CS%nFreq, CS%nMode), source=-1)
+  allocate(CS%id_itide_drag_times_En(CS%nFreq, CS%nMode), source=-1)
+  allocate(CS%id_tot_En_over_h(CS%nFreq, CS%nMode), source=-1)
   allocate(CS%id_TKE_itidal_input(CS%nFreq), source=-1)
   do fr=1,CS%nFreq
     ! Register 2-D energy input into internal tides for each frequency
@@ -4226,8 +4411,26 @@ subroutine internal_tides_init(Time, G, GV, US, param_file, diag, CS)
     write(var_descript, '("Interior and bottom drag int tide decay timescale in frequency ",i1, " mode ",i1)') fr, m
 
     CS%id_itide_drag(fr,m) = register_diag_field('ocean_model', var_name, diag%axesT1, Time, &
-                                                 's-1', conversion=US%s_to_T)
+                                                 var_descript, 's-1', conversion=US%s_to_T)
+
+    ! Register 2-D drag scale used for quadratic bottom drag for each frequency and mode times En
+    write(var_name, '("ITide_dragxEn_freq",i1,"_mode",i1)') fr, m
+    write(var_descript, '("Interior and bottom drag int tide energy flux in frequency ",i1, " mode ",i1)') fr, m
+    CS%id_itide_drag_times_En(fr,m) = register_diag_field('ocean_model', var_name, diag%axesT1, Time, &
+                                                          var_descript, 'W/m2', conversion=HZ2_T3_to_W_m2)
+    ! Register 2-D total energy over h
+    write(var_name, '("tot_En_over_h_freq",i1,"_mode",i1)') fr, m
+    write(var_descript, '("total energy over h at frequency ",i1, " mode ",i1)') fr, m
+    CS%id_tot_En_over_h(fr,m) = register_diag_field('ocean_model', var_name, diag%axesT1, Time, &
+                                                    var_descript, 'J/m', conversion=HZ2_T2_to_J_m2*GV%Z_to_H*US%m_to_Z)
   enddo ; enddo
+
+  if (any(CS%id_En_ang_mode > 0) .or. any(CS%id_itidal_loss_ang_mode > 0)) then
+    allocate(CS%mask3d_ang(isd:ied, jsd:jed, CS%nAngle), source=0.0)
+    do a=1,CS%nAngle ; do j=jsd,jed ; do i=isd,ied
+      CS%mask3d_ang(i,j,a) = G%mask2dT(i,j)
+    enddo ; enddo ; enddo
+  endif
 
 
   do m=1,CS%nMode
@@ -4337,7 +4540,8 @@ subroutine internal_tides_end(CS)
   if (allocated(CS%En_restart_mode4)) deallocate(CS%En_restart_mode4)
   if (allocated(CS%En_restart_mode5)) deallocate(CS%En_restart_mode5)
 
-  ! Diagnostic handles
+  ! Diagnostic handles and masks
+  if (allocated(CS%mask3d_ang)) deallocate(CS%mask3d_ang)
   if (allocated(CS%id_cn)) deallocate(CS%id_cn)
   if (allocated(CS%id_En_mode)) deallocate(CS%id_En_mode)
   if (allocated(CS%id_En_ang_mode)) deallocate(CS%id_En_ang_mode)
